@@ -7,6 +7,7 @@
 set -uo pipefail
 HERE="$(cd "$(dirname "$0")" && pwd)"
 source "$HERE/casenet-tools.env"
+source "$HERE/opera-proc.sh"
 cd "$REPO" || exit 1
 
 LOG="$REPO/supervisor.log"
@@ -16,6 +17,11 @@ PIDFILE3="$REPO/.opera-monitor-slco.pid"
 PIDFILE4="$REPO/.opera-monitor-shull.pid"
 RESTART_STAMP="$REPO/.opera-restart-stamp"
 OPERA_RESTART_COOLDOWN=600   # min seconds between forced Opera restarts (anti-storm)
+OPERA_START_GRACE=${OPERA_START_GRACE:-600}  # a browser younger than this may still be starting
+CPU_STAMP="$REPO/.opera-cpu-stamp"
+OPERA_HOT_PCT=${OPERA_HOT_PCT:-60}           # percent of one core, averaged over a tick
+OPERA_HOT_TICKS=${OPERA_HOT_TICKS:-10}       # ticks in a row above it (10 x 3 min)
+OPERA_HOT_COOLDOWN=${OPERA_HOT_COOLDOWN:-21600}
 log(){ echo "[$(date -u +%FT%TZ)] $*" >> "$LOG"; }
 
 # Single instance.
@@ -73,6 +79,16 @@ fi
 for _ in $(seq 1 15); do [ -S /tmp/.X11-unix/X99 ] && break; sleep 1; done
 [ -S /tmp/.X11-unix/X99 ] || { log "FATAL X :99 absent"; exit 1; }
 
+# Down means three misses in a row. On 22 Dec 2026 the host capped this box to a tenth of a
+# core, a live browser missed one 4 s probe, and the supervisor launched another one on top.
+cdp_down_confirmed(){
+  local _
+  for _ in 1 2 3; do
+    curl -s --max-time 15 "http://127.0.0.1:$CDP_PORT/json/version" >/dev/null 2>&1 && return 1
+    sleep 5
+  done
+  return 0
+}
 cdp_up(){ curl -s --max-time 4 "http://127.0.0.1:$CDP_PORT/json/version" >/dev/null 2>&1; }
 # Egress is measured with curl, not through the browser. The supervisor runs
 # inside the usvpn network namespace, so a plain request leaves by the tunnel,
@@ -96,7 +112,11 @@ egress(){
 }
 
 # Launch a fresh headful Opera GX under Xvfb with CDP. Waits (up to ~40s) for CDP.
+# One browser per profile, always: whatever still runs on the profile is stopped first.
+# Deleting the Singleton lock below defeats Opera's own guard, so this is the only one.
+# Without it, 24 browsers piled up on one profile on 22 Dec 2026.
 launch_opera(){
+  stop_opera || { log "FATAL old Opera will not die -> not launching a second one"; return 1; }
   rm -f "$OPERA_PROFILE"/Singleton* 2>/dev/null
   DISPLAY=:99 nohup "$OPERA_BIN" --user-data-dir="$OPERA_PROFILE" \
     --no-first-run --no-default-browser-check --no-sandbox \
@@ -111,7 +131,7 @@ restart_cooldown_ok(){
   local now last
   now=$(date +%s)
   last=$(cat "$RESTART_STAMP" 2>/dev/null || echo 0)
-  [ $(( now - last )) -ge "$OPERA_RESTART_COOLDOWN" ]
+  [ $(( now - last )) -ge "${1:-$OPERA_RESTART_COOLDOWN}" ]
 }
 
 # Kill a HUNG Opera (CDP HTTP still answers but the renderer is frozen, so it can't
@@ -122,9 +142,6 @@ restart_cooldown_ok(){
 restart_opera(){
   date +%s > "$RESTART_STAMP"
   log "restarting Opera (kill hung browser + relaunch)"
-  # Pattern is Opera-specific (only Opera carries this profile flag in its argv);
-  # the supervisor + egress node procs do not, so this won't self-match.
-  pkill -KILL -f "user-data-dir=$OPERA_PROFILE" 2>/dev/null
   # bounce every monitor so none sit in a long backoff pointing at the dead browser
   for pf in "$PIDFILE" "$PIDFILE2" "$PIDFILE3" "$PIDFILE4"; do
     [ -f "$pf" ] && kill "$(cat "$pf" 2>/dev/null)" 2>/dev/null
@@ -135,10 +152,28 @@ restart_opera(){
 }
 
 # 2) Ensure Opera is up with CDP.
-if ! cdp_up; then
+if ! cdp_up && cdp_down_confirmed; then
+  age=$(opera_age)
+  if [ -n "$age" ] && [ "$age" -lt "$OPERA_START_GRACE" ]; then
+    log "Opera CDP down, but Opera is only ${age}s old -> letting it start"
+    exit 0
+  fi
   log "Opera CDP down -> launching"
   launch_opera
   cdp_up && log "Opera CDP up" || log "Opera CDP STILL down after launch"
+fi
+
+# 2b) A page that spins in the background keeps the monitors reading, so nothing else here
+#     notices it. From 14 Dec 2026 this box burned over a core for days, and the host then
+#     capped the whole VPS. A long hot run gets one restart, at most one per cooldown.
+hot=$(opera_hot_ticks "$CPU_STAMP" "$OPERA_HOT_PCT")
+if [ "$hot" -ge "$OPERA_HOT_TICKS" ]; then
+  if restart_cooldown_ok "$OPERA_HOT_COOLDOWN"; then
+    log "Opera above ${OPERA_HOT_PCT}% of a core for $hot ticks -> restarting it"
+    restart_opera
+  else
+    log "WARN Opera above ${OPERA_HOT_PCT}% of a core for $hot ticks (restart cooldown active)"
+  fi
 fi
 
 # 3) Ensure US egress. Two failure modes, healed differently:
